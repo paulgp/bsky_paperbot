@@ -11,6 +11,10 @@ import hashlib
 import tempfile
 import os
 
+MAX_POSTS_PER_RUN = int(os.environ.get("MAX_POSTS_PER_RUN", "10"))
+MAX_QUEUE_AGE = 3 * 24 * 3600  # seconds a paper may wait before it is skipped
+MAX_FAILURES = 3  # give up on a run after this many failed posts
+
 
 class ArxivBot:
     def __init__(self, handle: str, password: str):
@@ -133,47 +137,76 @@ class ArxivBot:
             for entry in feed.entries
         }
 
-    def update_archive(self, feed: Dict, archive_file: str = "combined.json") -> tuple:
-        """Update archive with new entries"""
+    @staticmethod
+    def load_archive(archive_file: str) -> Dict:
         try:
             with open(archive_file, "r") as f:
-                archive = json.load(f)
+                return json.load(f)
         except FileNotFoundError:
-            archive = {}
+            return {}
 
-        new_archive = archive.copy()
-        for k, v in feed.items():
+    @staticmethod
+    def save_archive(archive: Dict, archive_file: str) -> None:
+        tmp = archive_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(archive, f)
+        os.replace(tmp, archive_file)
+
+    def run(self, archive_file: str = "combined.json"):
+        """Main bot loop.
+
+        Archive entries carry a "posted" field: False means queued, True means
+        posted, "skipped" means it sat in the queue too long. Entries without
+        the field predate the queue and were already posted. Progress is saved
+        after every post so an interrupted run never causes duplicates.
+        """
+        archive = self.load_archive(archive_file)
+        now = time.time()
+
+        # Queue any papers we have not seen before
+        for k, v in self.get_arxiv_feed().items():
             if k not in archive:
-                new_archive[k] = v
+                archive[k] = {**v, "posted": False, "queued_at": now}
 
-        if len(new_archive) > len(archive):
-            with open(archive_file, "w") as f:
-                json.dump(new_archive, f)
+        # Drop stale queue entries so a backlog can never grow without bound
+        for v in archive.values():
+            if v.get("posted", True) is False and now - v.get("queued_at", now) > MAX_QUEUE_AGE:
+                v["posted"] = "skipped"
 
-        return feed, archive
+        queue = [k for k, v in archive.items() if v.get("posted", True) is False]
+        self.save_archive(archive, archive_file)
+        print(f"{len(queue)} papers queued; posting up to {MAX_POSTS_PER_RUN} this run")
 
-    def run(self):
-        """Main bot loop"""
-        feed, archive = self.update_archive(self.get_arxiv_feed())
-        new_posts = 0
+        if queue:
+            posted = failed = 0
+            for i, k in enumerate(queue[:MAX_POSTS_PER_RUN]):
+                if i:
+                    time.sleep(random.randint(60, 300))
+                v = archive[k]
+                try:
+                    self.create_post(v["title"], v["link"], v["description"], v["authors"])
+                except Exception as e:
+                    failed += 1
+                    print(f"Failed to post {k}: {e!r}")
+                    if failed >= MAX_FAILURES:
+                        break
+                    continue
+                v["posted"] = True
+                posted += 1
+                self.save_archive(archive, archive_file)
+                print(f"Posted {k}")
+            print(f"Posted {posted}, failed {failed}, {len(queue) - posted} still queued")
+            if failed and not posted:
+                raise SystemExit(1)
+            return
 
-        # Post new papers
-        for k, v in feed.items():
-            if k not in archive:
-                self.create_post(v["title"], v["link"], v["description"], v["authors"])
-                time.sleep(random.randint(60, 300))
-                new_posts += 1
-
-        # Post random paper if no new ones found
-        if new_posts == 0 and len(archive) > 2:
-            paper = random.choice(list(archive.values()))
-            # if paper contains key authors - back-compat
-            if "authors" in paper:
-                auth = paper["authors"]
-            else:
-                auth = ""
-            self.create_post(paper["title"], paper["link"], paper["description"], auth)
-            time.sleep(random.randint(30, 60))
+        # Post a random old paper if nothing new is waiting
+        old = [v for v in archive.values() if v.get("posted", True) is True]
+        if len(old) > 2:
+            paper = random.choice(old)
+            self.create_post(
+                paper["title"], paper["link"], paper["description"], paper.get("authors", "")
+            )
 
 
 def main():

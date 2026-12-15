@@ -4,9 +4,16 @@ on:
   schedule:
     - cron: "0 1,3,16,19,22 * * *"
 
+# Never run two posters at once: a queued run waits for the current one,
+# so both cannot post the same papers.
+concurrency:
+  group: posterbot
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v5
@@ -23,13 +30,18 @@ jobs:
           cache: 'pip' # caching pip dependencies
       - run: pip install -r requirements.txt
       - name: scrape and run
+        timeout-minutes: 75
         run: python3 paperbot.py
         env:
           BSKYBOT: ${{ secrets.BSKYBOT }}
           BSKYPWD: ${{ secrets.BSKYPWD }}
+      # Runs even if posting failed or timed out, so the record of what was
+      # already posted is saved and nothing gets posted twice.
       - name: Commit and push
+        if: always()
         uses: EndBug/add-and-commit@v11
         with:
+          pull: "--rebase --autostash"
           add: "."
           push: true
           default_author: github_actions
